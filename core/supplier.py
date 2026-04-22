@@ -274,8 +274,15 @@ def _get_contact_candidates(soup: Optional[BeautifulSoup], base: str) -> list:
     seen: set = set()
     candidates: list = []
 
+    _SKIP_SEGMENTS = re.compile(
+        r'/(?:jobs?|vacanc|career|catalog|products?|news|blog|articles?|shop|order|basket|cart|'
+        r'review|forum|faq|support|help|search|sitemap|privacy|terms|policy|payment|delivery|'
+        r'partners?|dealer|vacancy|vacansii|promo|specials?)(?:/|$)',
+        re.I,
+    )
+
     def _add(url: str):
-        if url not in seen:
+        if url not in seen and not _SKIP_SEGMENTS.search(url):
             seen.add(url)
             candidates.append(url)
 

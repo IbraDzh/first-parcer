@@ -1,0 +1,30 @@
+# Virtual environment
+.venv/
+venv/
+env/
+
+# Python cache
+__pycache__/
+*.py[cod]
+*.pyo
+
+# IDE / editor
+.vscode/
+.idea/
+*.swp
+
+# Claude Code internal
+.claude/
+
+# Logs
+*.log
+launch.log
+
+# Output files (results)
+результаты/
+output/*.xlsx
+output/*.pdf
+
+# OS
+.DS_Store
+Thumbs.db
