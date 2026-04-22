@@ -1,8 +1,7 @@
+import asyncio
 import logging
 import re
-import ssl
 import urllib.request
-from concurrent.futures import ThreadPoolExecutor
 from typing import Optional
 from urllib.parse import urljoin, urlparse, quote
 
@@ -81,18 +80,31 @@ async def get_supplier_info(product_url: str, session=None) -> dict:
     if soup:
         _extract_name_email(soup, info)
 
-    # ── Уровень 2: страница контактов → только имя и email ────────────────────
+    # ── Уровень 2: перебираем контактные страницы, берём с лучшим контентом ────
     contacts_soup = None
-    contacts_url = await _find_contacts_url(soup, base)
-    if contacts_url and contacts_url != product_url:
-        logger.info(f'Contacts page: {contacts_url}')
-        contacts_soup = await scrape_static(contacts_url)
-        if contacts_soup:
-            tmp = {'legal_name': None, 'email': None}
-            _extract_name_email(contacts_soup, tmp)
-            for k in ('legal_name', 'email'):
-                if tmp[k]:
-                    info[k] = tmp[k]
+    candidates = _get_contact_candidates(soup, base)
+    best_score = -1
+    best_tmp: Optional[dict] = None
+
+    for cand_url in candidates[:8]:
+        if cand_url == product_url:
+            continue
+        cand_soup = await scrape_static(cand_url)
+        if not cand_soup:
+            continue
+        score = _score_contacts_page(cand_soup)
+        tmp = {'legal_name': None, 'email': None}
+        _extract_name_email(cand_soup, tmp)
+        if score > best_score and (tmp['legal_name'] or tmp['email']):
+            best_score = score
+            best_tmp = tmp
+            contacts_soup = cand_soup
+            logger.info(f'Contacts page (score={score}): {cand_url}')
+
+    if best_tmp:
+        for k in ('legal_name', 'email'):
+            if best_tmp[k]:
+                info[k] = best_tmp[k]
 
     # ── Уровень 3: реестры ЕГРЮЛ — основной источник реквизитов ──────────────
     if info['legal_name']:
@@ -244,13 +256,11 @@ def _trim_address(raw: str) -> Optional[str]:
 
 # ── Поиск страницы контактов ──────────────────────────────────────────────────
 
-async def _find_contacts_url(
-    soup: Optional[BeautifulSoup],
-    base: str,
-) -> Optional[str]:
+def _get_contact_candidates(soup: Optional[BeautifulSoup], base: str) -> list:
     """
-    Ищет URL страницы контактов / реквизитов.
-    Сначала из ссылок на странице, потом по типичным путям.
+    Возвращает упорядоченный список URL-кандидатов страниц контактов/реквизитов.
+    Порядок: ссылки из навигации (конкретны для сайта) → hardcoded пути (общие).
+    HTTP-проверку не выполняет — вызывающий код сам выбирает лучшую страницу.
     """
     seen: set = set()
     candidates: list = []
@@ -263,8 +273,8 @@ async def _find_contacts_url(
     base_host = urlparse(base).netloc
     _REKVIZITY_KW = ('реквизит', 'rekvizit', 'requisit')
 
-    # 1. Ссылки с «реквизиты» в href/тексте — наиболее специфичны
     if soup:
+        # 1. Ссылки с «реквизиты» в href/тексте (наиболее специфичны)
         for a in soup.find_all('a', href=True):
             raw_href = a['href']
             text_lower = a.get_text(strip=True).lower()
@@ -273,12 +283,7 @@ async def _find_contacts_url(
                 if urlparse(full).netloc == base_host:
                     _add(full)
 
-    # 2. Hardcoded пути для реквизитов (приоритет перед общими «контакты»)
-    for path in ('/rekvizity', '/rekviziti', '/requisites', '/kontaktu', '/kontaktu/'):
-        _add(urljoin(base, path))
-
-    # 3. Остальные контактные ссылки из навигации
-    if soup:
+        # 2. Прочие контактные ссылки из навигации
         for a in soup.find_all('a', href=True):
             raw_href = a['href']
             href_lower = raw_href.lower()
@@ -288,48 +293,82 @@ async def _find_contacts_url(
                 if urlparse(full).netloc == base_host:
                     _add(full)
 
-    # 4. Остальные hardcoded пути
+    # 3. Hardcoded пути реквизитов (дополняют навигацию)
     for path in (
+        '/rekvizity', '/rekviziti', '/requisites',
+        '/kontaktu', '/kontaktu/',
         '/contacts', '/kontakty', '/contact',
         '/o-kompanii', '/about', '/about/contacts',
         '/about-company', '/o-nas', '/info', '/company',
     ):
         _add(urljoin(base, path))
 
-    # 5. Проверяем первые 12 кандидатов
-    import asyncio
-    loop = asyncio.get_event_loop()
-    for url in candidates[:12]:
-        ok = await loop.run_in_executor(_executor, _check_url_sync, url)
-        if ok:
-            return url
-
-    return None
+    return candidates
 
 
-def _check_url_sync(url: str) -> bool:
-    """Синхронная проверка доступности URL через urllib."""
-    try:
-        req = urllib.request.Request(url, headers={'User-Agent': USER_AGENTS[0]})
-        with urllib.request.urlopen(req, context=_ssl_ctx, timeout=8) as resp:
-            ct = resp.headers.get('Content-Type', '')
-            return resp.status == 200 and 'text/html' in ct
-    except Exception:
-        return False
+def _score_contacts_page(soup: BeautifulSoup) -> int:
+    """
+    Оценивает насколько страница содержит полезные реквизиты.
+    Чем выше оценка, тем надёжнее источник для legal_name.
+    """
+    text = soup.get_text(separator=' ', strip=True)
+    score = 0
+    # Явные метки наименования — самый надёжный сигнал
+    if any(p.search(text) for p in _LABEL_NAME_PATTERNS):
+        score += 3
+    # Наличие ИНН
+    if re.search(INN_PATTERN, text, re.I):
+        score += 2
+    # Юридическое лицо (ООО/АО и т.п.) надёжнее ИП
+    if re.search(r'\b(?:ООО|ОАО|ЗАО|АО|ПАО|НКО|МУП|ГУП)\b', text):
+        score += 2
+    # Метка адреса
+    if re.search(r'(?:юридический|фактический)\s+адрес', text, re.I):
+        score += 1
+    return score
 
 
 # ── Запросы к реестрам юридических лиц ───────────────────────────────────────
+
+def _names_compatible(query: str, result_name: str) -> bool:
+    """
+    Проверяет, что название компании из реестра совместимо с поисковым запросом.
+    Использует пересечение значимых токенов (≥4 буквы, без организационной формы).
+    """
+    if not result_name:
+        return True  # нечего проверять — пропускаем
+
+    def significant_tokens(s: str) -> set:
+        s = re.sub(r'[«»"\']', '', s)
+        s = re.sub(r'\b(?:ООО|ОАО|ЗАО|АО|ПАО|ИП|НКО|МУП|ГУП|ФГУП)\b', '', s, flags=re.I)
+        return {t.upper() for t in re.findall(r'[а-яёА-ЯЁa-zA-Z]{4,}', s)}
+
+    q_tokens = significant_tokens(query)
+    r_tokens = significant_tokens(result_name)
+
+    if not q_tokens:
+        return True  # имя состоит только из формы (ООО/ИП) — нечего сравнивать
+
+    return bool(q_tokens & r_tokens)
+
 
 async def _query_registries(company_name: str) -> Optional[dict]:
     """Последовательно запрашивает реестры: rusprofile.ru → zachestnyibiznes.ru."""
     result = await _query_rusprofile(company_name)
     if result and result.get('inn'):
-        logger.info(f'rusprofile: INN={result["inn"]}')
-        return result
+        if _names_compatible(company_name, result.get('legal_name', '')):
+            logger.info(f'rusprofile: INN={result["inn"]}')
+            return result
+        logger.debug(f'rusprofile name mismatch: {company_name!r} → {result.get("legal_name")!r}')
+
     result = await _query_zachestnyibiznes(company_name)
     if result and result.get('inn'):
-        logger.info(f'zachestnyibiznes: INN={result["inn"]}')
-    return result
+        if _names_compatible(company_name, result.get('legal_name', '')):
+            logger.info(f'zachestnyibiznes: INN={result["inn"]}')
+            return result
+        logger.debug(f'zachestnyibiznes name mismatch: {company_name!r} → {result.get("legal_name")!r}')
+
+    return None
 
 
 # ── rusprofile.ru ──────────────────────────────────────────────────────────────
@@ -360,7 +399,6 @@ def _rusprofile_sync(company_name: str) -> Optional[dict]:
 
 
 async def _query_rusprofile(company_name: str) -> Optional[dict]:
-    import asyncio
     loop = asyncio.get_event_loop()
     return await loop.run_in_executor(_executor, _rusprofile_sync, company_name)
 
@@ -492,6 +530,5 @@ def _by_domain_sync(netloc: str) -> Optional[dict]:
 
 
 async def _query_by_domain(netloc: str) -> Optional[dict]:
-    import asyncio
     loop = asyncio.get_event_loop()
     return await loop.run_in_executor(_executor, _by_domain_sync, netloc)
