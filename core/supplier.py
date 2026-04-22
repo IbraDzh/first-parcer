@@ -108,8 +108,17 @@ async def get_supplier_info(product_url: str, session=None) -> dict:
 
     # ── Уровень 3: реестры ЕГРЮЛ — основной источник реквизитов ──────────────
     if info['legal_name']:
-        logger.info(f'Querying registries for: {info["legal_name"]}')
-        registry = await _query_registries(info['legal_name'])
+        # Ищем ИНН на сайте поставщика — используем как hint для разрешения дублей
+        _inn_hint: Optional[str] = None
+        for _s in filter(None, [contacts_soup, soup]):
+            _m = re.search(INN_PATTERN, _s.get_text(separator=' '), re.I)
+            if _m and len(_m.group(1)) in (10, 12):
+                _inn_hint = _m.group(1)
+                break
+
+        _hint_info = f' (INN hint: {_inn_hint})' if _inn_hint else ''
+        logger.info(f'Querying registries for: {info["legal_name"]}{_hint_info}')
+        registry = await _query_registries(info['legal_name'], inn_hint=_inn_hint)
         if registry:
             for key in ('inn', 'kpp', 'legal_address', 'legal_name'):
                 if registry.get(key):
@@ -352,35 +361,42 @@ def _names_compatible(query: str, result_name: str) -> bool:
     return bool(q_tokens & r_tokens)
 
 
-async def _query_registries(company_name: str) -> Optional[dict]:
-    """Последовательно запрашивает реестры: rusprofile.ru → zachestnyibiznes.ru."""
-    result = await _query_rusprofile(company_name)
+async def _query_registries(
+    company_name: str,
+    inn_hint: Optional[str] = None,
+) -> Optional[dict]:
+    """
+    Последовательно запрашивает реестры: rusprofile.ru → zachestnyibiznes.ru.
+    inn_hint: ИНН, найденный на сайте поставщика — используется для разрешения
+    дублей в реестре (несколько компаний с одинаковым названием).
+    """
+    result = await _query_rusprofile(company_name, inn_hint=inn_hint)
     if result and result.get('inn'):
-        if _names_compatible(company_name, result.get('legal_name', '')):
-            logger.info(f'rusprofile: INN={result["inn"]}')
-            return result
-        logger.debug(f'rusprofile name mismatch: {company_name!r} → {result.get("legal_name")!r}')
+        logger.info(f'rusprofile: INN={result["inn"]}')
+        return result
 
     result = await _query_zachestnyibiznes(company_name)
     if result and result.get('inn'):
         if _names_compatible(company_name, result.get('legal_name', '')):
             logger.info(f'zachestnyibiznes: INN={result["inn"]}')
+            # Если КПП не нашёлся — ищем rusprofile напрямую по ИНН (точный поиск)
+            if not result.get('kpp'):
+                rp = await _query_rusprofile(result['inn'])
+                if rp and rp.get('kpp'):
+                    result['kpp'] = rp['kpp']
+                    if rp.get('legal_address') and not result.get('legal_address'):
+                        result['legal_address'] = rp['legal_address']
             return result
-        logger.debug(f'zachestnyibiznes name mismatch: {company_name!r} → {result.get("legal_name")!r}')
+        logger.debug(f'zachestnyibiznes mismatch: {company_name!r} → {result.get("legal_name")!r}')
 
     return None
 
 
 # ── rusprofile.ru ──────────────────────────────────────────────────────────────
 
-def _rusprofile_sync(company_name: str) -> Optional[dict]:
-    """Синхронный запрос к rusprofile.ru (запускается в executor)."""
+def _fetch_html_sync(url: str) -> Optional[str]:
+    """Синхронный HTTP GET, возвращает HTML или None."""
     try:
-        clean = re.sub(r'ООО|ОАО|ЗАО|АО|ПАО|ИП|НКО|[«»"\']', '', company_name).strip()
-        if len(clean) < 3:
-            clean = company_name
-
-        url = f'https://www.rusprofile.ru/search?query={quote(clean)}&type=ul'
         req = urllib.request.Request(url, headers={
             'User-Agent': USER_AGENTS[0],
             'Accept-Language': 'ru-RU,ru;q=0.9',
@@ -389,68 +405,122 @@ def _rusprofile_sync(company_name: str) -> Optional[dict]:
         with urllib.request.urlopen(req, context=_ssl_ctx, timeout=REQUEST_TIMEOUT) as resp:
             if resp.status != 200:
                 return None
-            html = resp.read().decode('utf-8', errors='replace')
+            return resp.read().decode('utf-8', errors='replace')
+    except Exception:
+        return None
 
-        soup = BeautifulSoup(html, 'lxml')
-        return _parse_rusprofile_card(soup)
+
+def _find_rusprofile_links(soup: BeautifulSoup) -> list:
+    """Находит ссылки /id/... на детальные карточки из страницы поиска rusprofile."""
+    links = []
+    seen: set = set()
+    for a in soup.find_all('a', href=True):
+        href = a['href']
+        if re.match(r'^/id/\d+$', href):
+            full = f'https://www.rusprofile.ru{href}'
+            if full not in seen:
+                seen.add(full)
+                links.append(full)
+    return links
+
+
+def _parse_rusprofile_detail(soup: BeautifulSoup) -> Optional[dict]:
+    """
+    Парсит детальную страницу компании rusprofile.ru по стабильным id-атрибутам:
+    #clip_inn, #clip_kpp, #clip_address, h1[itemprop=name].
+    """
+    result = {}
+
+    inn_el = soup.find(id='clip_inn')
+    if inn_el:
+        inn = inn_el.get_text(strip=True)
+        if re.match(r'^\d{10,12}$', inn):
+            result['inn'] = inn
+
+    kpp_el = soup.find(id='clip_kpp')
+    if kpp_el:
+        kpp = kpp_el.get_text(strip=True)
+        if re.match(r'^\d{9}$', kpp):
+            result['kpp'] = kpp
+
+    h1 = soup.find('h1', attrs={'itemprop': 'name'})
+    if h1:
+        name = _clean_legal_name(h1.get_text(strip=True))
+        if name:
+            result['legal_name'] = name
+
+    addr_el = soup.find(id='clip_address')
+    if addr_el:
+        for tag in addr_el.find_all(['meta', 'button']):
+            tag.decompose()
+        for tag in addr_el.find_all(class_='copy_button'):
+            tag.decompose()
+        addr = re.sub(r'\s+', ' ', addr_el.get_text(separator='', strip=True)).strip()
+        addr = re.sub(r',(?!\s)', ', ', addr)   # добавляем пробел после запятой если его нет
+        addr = _trim_address(addr)
+        if addr:
+            result['legal_address'] = addr
+
+    return result if result.get('inn') else None
+
+
+def _rusprofile_sync(company_name: str, inn_hint: Optional[str] = None) -> Optional[dict]:
+    """
+    Ищет компанию на rusprofile.ru через детальные страницы /id/...
+
+    Стратегия выбора при нескольких результатах:
+    - Если передан inn_hint (ИНН найден на сайте поставщика) → точное совпадение по ИНН
+    - Иначе → первая карточка с совместимым названием компании
+    """
+    try:
+        clean = re.sub(r'ООО|ОАО|ЗАО|АО|ПАО|ИП|НКО|[«»"\']', '', company_name).strip()
+        if len(clean) < 3:
+            clean = company_name
+
+        search_html = _fetch_html_sync(
+            f'https://www.rusprofile.ru/search?query={quote(clean)}&type=ul'
+        )
+        if not search_html:
+            return None
+
+        search_soup = BeautifulSoup(search_html, 'lxml')
+        detail_links = _find_rusprofile_links(search_soup)
+
+        if not detail_links:
+            logger.debug('rusprofile: no detail links in search results')
+            return None
+
+        if inn_hint:
+            # Точный поиск: ищем карточку с нужным ИНН (до 5 результатов)
+            for link in detail_links[:5]:
+                html = _fetch_html_sync(link)
+                if not html:
+                    continue
+                result = _parse_rusprofile_detail(BeautifulSoup(html, 'lxml'))
+                if result and result.get('inn') == inn_hint:
+                    logger.debug(f'rusprofile: matched by INN hint {inn_hint}')
+                    return result
+            return None  # hint не совпал ни с одной карточкой
+
+        # Без hint: берём первую карточку с совместимым названием
+        for link in detail_links[:3]:
+            html = _fetch_html_sync(link)
+            if not html:
+                continue
+            result = _parse_rusprofile_detail(BeautifulSoup(html, 'lxml'))
+            if result and _names_compatible(company_name, result.get('legal_name', '')):
+                return result
+
+        return None
+
     except Exception as e:
         logger.debug(f'rusprofile query failed: {e}')
         return None
 
 
-async def _query_rusprofile(company_name: str) -> Optional[dict]:
+async def _query_rusprofile(company_name: str, inn_hint: Optional[str] = None) -> Optional[dict]:
     loop = asyncio.get_event_loop()
-    return await loop.run_in_executor(_executor, _rusprofile_sync, company_name)
-
-
-def _parse_rusprofile_card(soup: BeautifulSoup) -> Optional[dict]:
-    """Парсит первую карточку компании на rusprofile.ru через regex."""
-    result = {}
-    full_text = soup.get_text(separator=' ', strip=True)
-
-    # Находим первое упоминание ИНН на странице
-    inn_m = re.search(r'ИНН[:\s]*(\d{10,12})', full_text)
-    if not inn_m:
-        return None
-
-    result['inn'] = inn_m.group(1)
-
-    # Смотрим в окне ±600 символов вокруг ИНН
-    start = max(0, inn_m.start() - 600)
-    end = min(len(full_text), inn_m.end() + 600)
-    window = full_text[start:end]
-
-    kpp_m = re.search(r'КПП[:\s]*(\d{9})', window)
-    if kpp_m:
-        result['kpp'] = kpp_m.group(1)
-
-    # Наименование — в тексте ДО ИНН
-    pre_inn = full_text[start:inn_m.start()]
-    name_m = LEGAL_NAME_PATTERN.search(pre_inn)
-    if name_m:
-        result['legal_name'] = _clean_legal_name(name_m.group(1))
-
-    # Если не нашли через regex — пробуем CSS-классы
-    if not result.get('legal_name'):
-        for cls_pat in (r'company.?name', r'org.?name', r'title', r'name'):
-            el = soup.find(class_=re.compile(cls_pat, re.I))
-            if el:
-                cleaned = _clean_legal_name(el.get_text(strip=True))
-                if cleaned:
-                    result['legal_name'] = cleaned
-                    break
-
-    # Адрес — ищем 6-значный индекс
-    addr_m = re.search(
-        r'(\d{6},\s*(?:г\.|город|гор\.)\s*\S+[^,\n]{5,},[^,\n]{5,150})',
-        window
-    )
-    if addr_m:
-        addr = _trim_address(addr_m.group(1))
-        if addr:
-            result['legal_address'] = addr
-
-    return result if result else None
+    return await loop.run_in_executor(_executor, _rusprofile_sync, company_name, inn_hint)
 
 
 # ── zachestnyibiznes.ru ────────────────────────────────────────────────────────
