@@ -1,5 +1,6 @@
 import asyncio
 import logging
+import statistics
 from dataclasses import dataclass, field
 from typing import Callable, Optional
 
@@ -129,9 +130,11 @@ async def _process_product(
         log(f'  Найдено {len(search_results)} кандидатов в поиске')
 
     seen_domains: set = set()
+    collect_limit = MAX_SUPPLIERS_PER_PRODUCT * 2  # запас для фильтрации цен
+    collected: list = []  # (entry_dict, screenshot_bytes)
 
     for sr in search_results:
-        if len([e for e in result.entries if e.get('url')]) >= MAX_SUPPLIERS_PER_PRODUCT:
+        if len(collected) >= collect_limit:
             break
 
         url    = sr['url']
@@ -143,20 +146,34 @@ async def _process_product(
         log(f'  → {url}')
 
         async with semaphore:
-            entry = await _extract_entry(
-                url=url,
-                product_name=product_name,
-                row_number=global_row_counter[0],
-                output_dir=output_dir,
-                pw_ctx=pw_ctx,
-                log=log,
-            )
+            pair = await _extract_entry(url=url, product_name=product_name, pw_ctx=pw_ctx, log=log)
 
-        if entry:
-            result.entries.append(entry)
-            global_row_counter[0] += 1
-            log(f'  ✓ Поставщик {len(result.entries)}: {domain}')
-            progress(step_offset + len(result.entries), total_steps)
+        if pair:
+            collected.append(pair)
+            log(f'  ✓ Кандидат {len(collected)}: {domain}')
+
+    # Фильтрация ценовых выбросов по кластеру
+    raw_entries = [e for e, _ in collected]
+    filtered = _filter_price_outliers(raw_entries, log)
+    filtered_urls = {e['url'] for e in filtered}
+
+    # Назначаем номера строк и сохраняем PDF только для прошедших фильтр
+    screenshot_map = {e['url']: sc for e, sc in collected}
+    for entry in filtered:
+        if len(result.entries) >= MAX_SUPPLIERS_PER_PRODUCT:
+            break
+
+        row_number = global_row_counter[0]
+        entry['row_number'] = row_number
+        pdf_name = f'{row_number} {entry["product_name"]}.pdf'
+        screenshot = screenshot_map.get(entry['url'])
+        if screenshot:
+            save_pdf(screenshot, output_dir, pdf_name)
+        entry['pdf_file'] = pdf_name
+        global_row_counter[0] += 1
+        result.entries.append(entry)
+        log(f'  ✓ Поставщик {len(result.entries)}: {get_domain(entry["url"])}')
+        progress(step_offset + len(result.entries), total_steps)
 
     # Пустые строки до MAX_SUPPLIERS_PER_PRODUCT
     filled = len(result.entries)
@@ -167,17 +184,15 @@ async def _process_product(
     return result
 
 
-# ── Извлечение данных с одной страницы ───────────────────────────────────────
+# ── Извлечение данных с одной страницы (без PDF — только данные + скриншот) ───
 
 async def _extract_entry(
     url: str,
     product_name: str,
-    row_number: int,
-    output_dir: str,
     pw_ctx,
     log: Callable,
-) -> Optional[dict]:
-
+) -> Optional[tuple]:
+    """Возвращает (entry_dict, screenshot_bytes) или None."""
     try:
         scrape_result = await scrape_page(url, pw_context=pw_ctx)
         if not scrape_result:
@@ -201,12 +216,8 @@ async def _extract_entry(
         if not screenshot:
             screenshot = await _take_screenshot(url, pw_ctx)
 
-        pdf_name = f'{row_number} {product_name}.pdf'
-        if screenshot:
-            save_pdf(screenshot, output_dir, pdf_name)
-
-        return {
-            'row_number':    row_number,
+        entry = {
+            'row_number':    None,   # назначается после фильтрации
             'product_name':  product_data.get('name') or product_name,
             'unit':          product_data.get('unit'),
             'price':         product_data.get('price'),
@@ -218,8 +229,9 @@ async def _extract_entry(
             'website':       supplier.get('website'),
             'email':         supplier.get('email'),
             'url':           url,
-            'pdf_file':      pdf_name,
+            'pdf_file':      None,   # назначается после фильтрации
         }
+        return entry, screenshot
 
     except Exception as e:
         log(f'    ✗ Ошибка: {e}')
@@ -243,6 +255,57 @@ async def _take_screenshot(url: str, pw_ctx) -> Optional[bytes]:
                 await page.close()
             except Exception:
                 pass
+
+
+def _filter_price_outliers(entries: list, log: Callable, max_deviation: float = 0.30) -> list:
+    """
+    Оставляет записи из наибольшего ценового кластера.
+    Кластер — группа цен, взаимно отличающихся не более чем на max_deviation.
+    Если только 1 цена или кластеризация ничего не убирает — возвращает оригинал.
+    """
+    def _parse(price_str: Optional[str]) -> Optional[float]:
+        if not price_str:
+            return None
+        try:
+            return float(price_str.replace(' ', '').replace(' ', '').replace(',', '.'))
+        except ValueError:
+            return None
+
+    real = [(e, _parse(e.get('price'))) for e in entries if e.get('url')]
+    values = [v for _, v in real if v is not None]
+
+    if len(values) < 2:
+        return entries
+
+    # Для каждой цены считаем, сколько других цен в пределах max_deviation
+    def neighbors(center: float) -> int:
+        return sum(1 for v in values if abs(v - center) / center <= max_deviation)
+
+    best_center = max(values, key=neighbors)
+    best_count  = neighbors(best_center)
+
+    # Если все цены уже в кластере — фильтровать нечего
+    if best_count == len(values):
+        return entries
+
+    outlier_urls: set = set()
+    for entry, val in real:
+        if val is not None and abs(val - best_center) / best_center > max_deviation:
+            log(
+                f'  ⚠ Цена {val:,.0f} вне кластера (центр {best_center:,.0f}, '
+                f'отклонение {abs(val - best_center) / best_center:.0%}) — '
+                f'пропускаем {entry.get("url")}'
+            )
+            outlier_urls.add(entry.get('url'))
+
+    kept = [e for e in entries if e.get('url') not in outlier_urls]
+
+    # Страховка: если убрали всё — вернуть без фильтрации
+    if not any(e.get('url') for e in kept):
+        log('  ⚠ Фильтр цен убрал все записи — возвращаем без фильтрации')
+        return entries
+
+    return kept
 
 
 def _empty_entry(product_name: str, row_number: int) -> dict:

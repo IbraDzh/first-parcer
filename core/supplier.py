@@ -314,8 +314,8 @@ def _get_contact_candidates(soup: Optional[BeautifulSoup], base: str) -> list:
         '/rekvizity', '/rekviziti', '/requisites',
         '/kontaktu', '/kontaktu/',
         '/contacts', '/kontakty', '/contact',
-        '/o-kompanii', '/about', '/about/contacts',
-        '/about-company', '/o-nas', '/info', '/company',
+        '/about/contacts', '/about/contact', '/about/rekvizity',
+        '/o-kompanii', '/about', '/about-company', '/o-nas', '/info', '/company',
     ):
         _add(urljoin(base, path))
 
@@ -325,7 +325,7 @@ def _get_contact_candidates(soup: Optional[BeautifulSoup], base: str) -> list:
 def _score_contacts_page(soup: BeautifulSoup) -> int:
     """
     Оценивает насколько страница содержит полезные реквизиты.
-    Чем выше оценка, тем надёжнее источник для legal_name.
+    Чем выше оценка, тем надёжнее источник для legal_name и email.
     """
     text = soup.get_text(separator=' ', strip=True)
     score = 0
@@ -340,6 +340,9 @@ def _score_contacts_page(soup: BeautifulSoup) -> int:
         score += 2
     # Метка адреса
     if re.search(r'(?:юридический|фактический)\s+адрес', text, re.I):
+        score += 1
+    # Email на странице
+    if soup.find('a', href=re.compile(r'^mailto:', re.I)):
         score += 1
     return score
 

@@ -43,13 +43,37 @@ def extract_name(soup: BeautifulSoup, url: str = '') -> Optional[str]:
     if val and isinstance(val, str) and not _COMPANY_NAME_RE.match(val):
         return val.strip()
 
-    # Microdata itemprop=name — проверяем, что элемент внутри product-блока
+    # Microdata itemprop=name — строго фильтруем нетоварные элементы
     for el in soup.find_all(attrs={'itemprop': 'name'}):
-        # Ищем ближайшего предка с product-признаком
-        parent = el.find_parent(attrs={'itemtype': re.compile(r'Product|Offer', re.I)})
-        if parent or el.name in ('h1', 'h2', 'span', 'div'):
-            text = el.get_text(strip=True)
-            if text and not _COMPANY_NAME_RE.match(text):
+        # Пропускаем хлебные крошки
+        if el.find_parent(attrs={'class': re.compile(r'breadcrumb|crumb|bread', re.I)}):
+            continue
+        if el.find_parent(attrs={'itemtype': re.compile(r'BreadcrumbList', re.I)}):
+            continue
+
+        text = el.get_text(strip=True)
+        if (not text
+                or len(text) <= 5
+                or text.rstrip().endswith(':')
+                or _COMPANY_NAME_RE.match(text)
+                or text.lower().strip() in _NAV_WORDS):
+            continue
+
+        if el.name in ('h1', 'h2'):
+            return text
+        elif el.name in ('span', 'div'):
+            product_parent = el.find_parent(attrs={'itemtype': re.compile(r'Product|Offer', re.I)})
+            if not product_parent:
+                continue
+            # Пропускаем вложенные свойства: проверяем, нет ли itemprop-предка между el и Product
+            has_itemprop_ancestor = False
+            for ancestor in el.parents:
+                if ancestor == product_parent:
+                    break
+                if ancestor.get('itemprop'):
+                    has_itemprop_ancestor = True
+                    break
+            if not has_itemprop_ancestor:
                 return text
 
     # H1 — самый надёжный источник названия товара на большинстве сайтов
