@@ -39,7 +39,18 @@ async def search_product(
 
         trusted_set = set(trusted_domains)
         results = [r for r in domain_results if r['domain'] in trusted_set]
+        found_domains = {r['domain'] for r in results}
         logger.info(f'По доверенным доменам найдено {len(results)} результатов')
+
+        # Шаг 1b: отдельный запрос для каждого домена, выбитого из общего поиска
+        missing = [d for d in trusted_domains[:5] if d not in found_domains]
+        for domain in missing:
+            targeted = await _do_search(f'{query} site:{domain}', max_results=5)
+            for r in targeted:
+                if r['domain'] == domain:
+                    results.append(r)
+                    logger.info(f'Targeted search hit: {domain}')
+                    break
 
     # Шаг 2: глобальный поиск, если мало результатов
     if len(results) < MAX_NEEDED:
