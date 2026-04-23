@@ -52,17 +52,16 @@ async def search_product(
                     logger.info(f'Targeted search hit: {domain}')
                     break
 
-    # Шаг 2: глобальный поиск, если мало результатов
-    if len(results) < MAX_NEEDED:
-        global_query = f'{query} купить цена поставщик'
-        global_results = await _do_search(global_query, max_results)
-        global_results = [r for r in global_results if _is_valid(r['url'])]
+    # Шаг 2: глобальный поиск всегда — добавляет новые домены сверх доверенных
+    global_query = f'{query} купить цена поставщик'
+    global_results = await _do_search(global_query, max_results)
+    global_results = [r for r in global_results if _is_valid(r['url'])]
 
-        existing_domains = {r['domain'] for r in results}
-        for r in global_results:
-            if r['domain'] not in existing_domains:
-                results.append(r)
-                existing_domains.add(r['domain'])
+    existing_domains = {r['domain'] for r in results}
+    for r in global_results:
+        if r['domain'] not in existing_domains:
+            results.append(r)
+            existing_domains.add(r['domain'])
 
     return results
 
