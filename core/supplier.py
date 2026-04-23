@@ -34,11 +34,14 @@ _LABEL_NAME_PATTERNS = [
 
 # Стоп-слова — адрес обрезается на них
 _ADDR_STOP = re.compile(
-    r'\b(?:ИНН|КПП|ОГРН|ОКПО|ОКВЭД|БИК|р/с|р\.с\.|к/с|к\.с\.|тел|email|www\.|http)'
+    r'\b(?:ИНН|КПП|ОГРН|ОКПО|ОКВЭД|БИК|р/с|р\.с\.|к/с|к\.с\.|тел|email|www\.|http|[Фф]актический)'
     r'|\+7[\s(]'        # телефоны вида +7 (xxx)
     r'|\(\d{3,4}\)',    # телефоны вида (код)
     re.IGNORECASE
 )
+
+# Кеш реквизитов: domain → info dict. Живёт в рамках одного запуска.
+_supplier_cache: dict = {}
 
 # Паттерн юридического адреса — только явные метки «юридический» или индекс
 ADDRESS_PATTERNS = [
@@ -65,6 +68,14 @@ async def get_supplier_info(product_url: str, session=None) -> dict:
     """
     parsed = urlparse(product_url)
     base = f'{parsed.scheme}://{parsed.netloc}'
+    domain = parsed.netloc
+
+    # Кеш: один и тот же поставщик продаёт разные товары — реквизиты не меняются
+    if domain in _supplier_cache:
+        cached = _supplier_cache[domain].copy()
+        cached['website'] = base
+        logger.debug(f'supplier cache hit: {domain}')
+        return cached
 
     info = {
         'legal_name':    None,
@@ -132,6 +143,13 @@ async def get_supplier_info(product_url: str, session=None) -> dict:
             for key, val in domain_result.items():
                 if not info.get(key) and val:
                     info[key] = val
+            # Если нашли ИНН но нет КПП/адреса — запрашиваем rusprofile по ИНН
+            if info.get('inn') and not info.get('kpp'):
+                rp = await _query_rusprofile_by_inn(info['inn'])
+                if rp:
+                    for key in ('kpp', 'legal_address', 'legal_name'):
+                        if rp.get(key) and not info.get(key):
+                            info[key] = rp[key]
 
     # ── Уровень 4: запасной regex по тексту сайта (если реестры пусты) ────────
     if not info['inn']:
@@ -140,6 +158,8 @@ async def get_supplier_info(product_url: str, session=None) -> dict:
             if info['inn']:
                 break
 
+    # Сохраняем в кеш (даже частичный результат — лучше чем повторный запрос)
+    _supplier_cache[domain] = info.copy()
     return info
 
 
@@ -377,21 +397,31 @@ async def _query_registries(
 ) -> Optional[dict]:
     """
     Последовательно запрашивает реестры: rusprofile.ru → zachestnyibiznes.ru.
-    inn_hint: ИНН, найденный на сайте поставщика — используется для разрешения
-    дублей в реестре (несколько компаний с одинаковым названием).
+    inn_hint: ИНН, найденный на сайте поставщика.
+    Если hint есть — сразу ищем по нему в rusprofile (точный результат, без
+    риска перепутать компанию). Это приоритетнее поиска по названию.
     """
+    # Приоритет: ИНН hint → rusprofile напрямую по ИНН
+    if inn_hint:
+        result = await _query_rusprofile_by_inn(inn_hint)
+        if result and result.get('inn'):
+            logger.info(f'rusprofile by INN hint: INN={result["inn"]}')
+            return result
+
+    # Поиск по названию через rusprofile
     result = await _query_rusprofile(company_name, inn_hint=inn_hint)
     if result and result.get('inn'):
         logger.info(f'rusprofile: INN={result["inn"]}')
         return result
 
+    # Поиск по названию через zachestnyibiznes
     result = await _query_zachestnyibiznes(company_name)
     if result and result.get('inn'):
         if _names_compatible(company_name, result.get('legal_name', '')):
             logger.info(f'zachestnyibiznes: INN={result["inn"]}')
             # Если КПП не нашёлся — ищем rusprofile напрямую по ИНН (точный поиск)
             if not result.get('kpp'):
-                rp = await _query_rusprofile(result['inn'])
+                rp = await _query_rusprofile_by_inn(result['inn'])
                 if rp and rp.get('kpp'):
                     result['kpp'] = rp['kpp']
                     if rp.get('legal_address') and not result.get('legal_address'):
@@ -531,6 +561,35 @@ def _rusprofile_sync(company_name: str, inn_hint: Optional[str] = None) -> Optio
 async def _query_rusprofile(company_name: str, inn_hint: Optional[str] = None) -> Optional[dict]:
     loop = asyncio.get_event_loop()
     return await loop.run_in_executor(_executor, _rusprofile_sync, company_name, inn_hint)
+
+
+def _rusprofile_by_inn_sync(inn: str) -> Optional[dict]:
+    """Прямой поиск на rusprofile.ru по ИНН — возвращает первую (головную) карточку."""
+    try:
+        search_html = _fetch_html_sync(
+            f'https://www.rusprofile.ru/search?query={inn}&type=ul'
+        )
+        if not search_html:
+            return None
+        search_soup = BeautifulSoup(search_html, 'lxml')
+        detail_links = _find_rusprofile_links(search_soup)
+        if not detail_links:
+            return None
+        html = _fetch_html_sync(detail_links[0])
+        if not html:
+            return None
+        result = _parse_rusprofile_detail(BeautifulSoup(html, 'lxml'))
+        if result and result.get('inn') == inn:
+            return result
+        return None
+    except Exception as e:
+        logger.debug(f'rusprofile by INN failed: {e}')
+        return None
+
+
+async def _query_rusprofile_by_inn(inn: str) -> Optional[dict]:
+    loop = asyncio.get_event_loop()
+    return await loop.run_in_executor(_executor, _rusprofile_by_inn_sync, inn)
 
 
 # ── zachestnyibiznes.ru ────────────────────────────────────────────────────────
