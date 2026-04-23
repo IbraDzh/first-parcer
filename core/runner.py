@@ -23,6 +23,7 @@ class ProductResult:
     product_name: str
     entries: list = field(default_factory=list)
     warning: Optional[str] = None
+    collected_domains: list = field(default_factory=list)  # все домены с ценой (до фильтра)
 
 
 @dataclass
@@ -74,10 +75,9 @@ async def run_parser(config: RunConfig):
                 )
                 all_results.append(result)
 
-                # Доверенные домены обновляем по первому товару
+                # Доверенные домены обновляем по первому товару (все найденные, не только прошедшие фильтр)
                 if i == 0:
-                    for entry in result.entries:
-                        d = get_domain(entry.get('url') or '')
+                    for d in result.collected_domains:
                         if d and d not in trusted_domains:
                             trusted_domains.append(d)
                     if trusted_domains:
@@ -151,6 +151,9 @@ async def _process_product(
         if pair:
             collected.append(pair)
             log(f'  ✓ Кандидат {len(collected)}: {domain}')
+
+    # Фиксируем все домены с ценой (до фильтра) — для trusted_domains следующих товаров
+    result.collected_domains = [get_domain(e['url']) for e, _ in collected if e.get('url')]
 
     # Фильтрация ценовых выбросов по кластеру
     raw_entries = [e for e, _ in collected]
