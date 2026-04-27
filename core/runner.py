@@ -13,7 +13,7 @@ from core.extractor import extract_product_data
 from core.supplier import get_supplier_info
 from output.excel import save_excel
 from output.pdf import save_pdf
-from utils.filters import get_domain, is_marketplace_heuristic
+from utils.filters import get_domain
 
 logger = logging.getLogger(__name__)
 
@@ -203,10 +203,6 @@ async def _extract_entry(
             return None
 
         soup, screenshot = scrape_result
-
-        if is_marketplace_heuristic(soup, url):
-            log(f'    ✗ Похоже на агрегатор — пропускаем')
-            return None
 
         product_data = extract_product_data(soup, url)
 

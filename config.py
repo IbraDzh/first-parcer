@@ -17,9 +17,6 @@ MARKETPLACE_BLACKLIST = {
     'market.ru', 'wikimart.ru',
 }
 
-# Если на сайте более N ссылок вида /catalog/, /product/ и т.д. — вероятно маркетплейс
-MARKETPLACE_PRODUCT_LINK_THRESHOLD = 200
-
 MAX_CONCURRENT_REQUESTS = 5
 MAX_SUPPLIERS_PER_PRODUCT = 3
 SEARCH_RESULTS_LIMIT = 25

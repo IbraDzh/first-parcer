@@ -1,7 +1,6 @@
-import re
 from urllib.parse import urlparse
 
-from config import MARKETPLACE_BLACKLIST, MARKETPLACE_PRODUCT_LINK_THRESHOLD
+from config import MARKETPLACE_BLACKLIST
 
 
 def get_domain(url: str) -> str:
@@ -26,33 +25,6 @@ def is_russian_site(url: str) -> bool:
     domain = get_domain(url)
     return domain.endswith('.ru') or domain.endswith('.рф')
 
-
-def is_marketplace_heuristic(soup, url: str) -> bool:
-    """
-    Эвристика: если на странице слишком много ссылок на товары — это агрегатор.
-    Дополнительно проверяем признаки маркетплейса в тексте страницы.
-    """
-    product_link_count = 0
-    product_url_patterns = re.compile(
-        r'/(product|item|goods|catalog|tovar|tovary|p/\d|product-\d)',
-        re.IGNORECASE
-    )
-
-    for a in soup.find_all('a', href=True):
-        if product_url_patterns.search(a['href']):
-            product_link_count += 1
-
-    if product_link_count > MARKETPLACE_PRODUCT_LINK_THRESHOLD:
-        return True
-
-    # Признаки маркетплейса в тексте
-    text = soup.get_text(separator=' ')[:3000].lower()
-    marketplace_signals = [
-        'продавцов на площадке', 'магазины на маркете',
-        'от разных продавцов', 'выбрать продавца',
-        'рейтинг продавца', 'отзывы о продавце',
-    ]
-    return sum(1 for s in marketplace_signals if s in text) >= 2
 
 
 def filter_urls(urls: list) -> list:
